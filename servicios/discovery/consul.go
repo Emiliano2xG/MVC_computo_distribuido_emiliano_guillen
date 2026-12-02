@@ -51,6 +51,11 @@ type Spec struct {
 	GRPC bool
 }
 
+func consulDisabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("CONSUL_HTTP_ADDR")))
+	return v == "off" || v == "disabled" || v == "-"
+}
+
 func consulBaseURL() string {
 	addr := os.Getenv("CONSUL_HTTP_ADDR")
 	if addr == "" {
@@ -90,6 +95,10 @@ func InstanceID(serviceName string) string {
 // Register da de alta un servicio en el service registry de Consul con su
 // health check. Reintenta hasta 12 veces (Consul puede estar arrancando).
 func Register(s Spec) (*Registration, error) {
+	if consulDisabled() {
+		log.Printf("consul: desactivado, no se registra %s (en Kubernetes el Service DNS hace de discovery)", s.Name)
+		return &Registration{}, nil
+	}
 	address, err := serviceAddress()
 	if err != nil {
 		return nil, fmt.Errorf("consul: hostname: %w", err)

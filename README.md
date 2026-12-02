@@ -1,10 +1,27 @@
 ﻿# Horarios UP
-Emiliano Guillén — 0250947
-Cómputo Distribuido, entrega acumulada (monolito -> microservicios -> gateway nginx -> Consul -> gRPC -> Kafka)
+Emiliano Guillén — 0250947  
+Cómputo Distribuido — entrega final (Kubernetes) + entregas anteriores acumuladas
 
-Pagina para armar horario de la universidad. Entras con tu correo de la UP, ves las materias de tu carrera, das de alta y de baja. Algunas ya vienen cursadas y otras inscritas en el horario.
+Página para armar el horario del semestre. Entras con el correo de la UP, ves las materias de tu carrera, te inscribes o te das de baja. El **cupo** y los **empalmes de horario** los decide el servidor, no la página.
 
-Todo el trafico del navegador pasa por un reverse proxy / gateway **nginx** (que tambien es el load balancer), en su propio contenedor. Atras hay 3 servicios, cada uno con 3 replicas. Los backends se registran en **Consul** (contenedor propio) y nginx arma sus upstreams desde ese catalogo. Ademas, cada backend habla **gRPC con protobuf**: los servicios se hablan entre si por gRPC y el gateway tambien balancea gRPC. Por ultimo, los servicios publican eventos de negocio en una cola de mensajeria asincrona con **Apache Kafka**, con un topico por servicio, y otros servicios reaccionan a ellos.
+Hay **tres servicios** en Go (`alumnos`, `materias`, `inscripciones`), cada uno con **3 réplicas**. El navegador no les habla directo: todo el REST pasa por un **gateway nginx**. Entre servicios se hablan por **gRPC** (síncrono: pregunto y espero). Los avisos van por **Kafka** (asíncrono: aviso y sigo).
+
+## Cómo se corre (elige uno)
+
+No corras los dos a la vez: pelean puertos y Docker.
+
+| | **Kubernetes (esto se presenta)** | **Docker Compose (entregas 1–8)** |
+|---|---|---|
+| Para qué | Entrega final: 3×3 réplicas, mTLS, 3 pilares, Kafka | Consul, Kafka UI, lista de espera, auditoría, Swagger |
+| Comando | `k8s\deploy.ps1` y luego `k8s\tunel.ps1` | `docker compose up --build -d` |
+| Página | http://127.0.0.1:30000 | http://localhost:3000 |
+| API | http://127.0.0.1:30080 | http://localhost:8000 |
+| Descubrimiento | DNS del Service (`alumnos:9090`) | Consul + consul-template |
+| gRPC | Pod a pod, **mTLS** (como K8_Lab) | Por nginx `:9000`, **sin TLS** |
+| Kafka | Sí: un broker + `notificaciones` | Sí: broker + UI + espera + auditoría |
+| Consul | Apagado (`CONSUL_HTTP_ADDR=off`) | Sí, UI en :8500 |
+
+Documentación de entrega: [`docs/Docs_0250947_Emiliano_Guillen.pdf`](docs/Docs_0250947_Emiliano_Guillen.pdf) (también `.docx`). Detalle del cluster: [`k8s/README.md`](k8s/README.md).
 
 ## Evolucion del proyecto (se acumula hacia la entrega final)
 
@@ -18,10 +35,117 @@ Todo el trafico del navegador pasa por un reverse proxy / gateway **nginx** (que
 | 6. Kafka | Cola de mensajeria asincrona con Apache Kafka (KRaft, contenedor propio). Un topico por servicio (`alumnos.eventos`, `materias.eventos`, `inscripciones.eventos`), productores en los backends, consumidores con grupo (`materias-cupos`, `notificaciones`), servicio nuevo `notificaciones` y Kafka UI. | `servicios/mensajeria`, `servicios/materias/cupos`, `servicios/notificaciones`, `docker-compose.yml` |
 | 7. Extras de produccion | **Observabilidad** (Prometheus + Grafana, descubren las replicas por Consul), servicio **`auditoria`** (bitacora permanente de eventos en Postgres, 2 replicas en un grupo de Kafka), **Swagger UI** con la API documentada (OpenAPI) y un gateway mas robusto (**rate limiting**, `X-Request-Id`, gzip, cabeceras de seguridad). | `observabilidad/`, `servicios/auditoria`, `servicios/discovery/metrics.go`, `docs/openapi.yaml`, `load_balancer/` |
 | 8. Experiencia del alumno | Pagina rediseñada y servicio nuevo **`espera`**. El alumno ve su semana en un **calendario** con resumen (materias, horas, proxima clase, avance de carrera), **busca y filtra** el catalogo, ve **cuantos lugares quedan**, y la pagina le avisa si una materia **empalma** con su horario (el servidor tambien lo rechaza con 409 / gRPC `Aborted`). Si una materia esta llena se puede **anotar en una lista de espera**: cuando alguien se da de baja, `espera` (que escucha `materia.cupo_liberado` en Kafka) lo inscribe solo por gRPC y le llega un **aviso en vivo** (campana + notificacion emergente). Tambien exporta el horario a **.ics** (Google/Outlook/Apple Calendar) y se imprime. | `frontend/`, `servicios/espera`, `servicios/inscripciones/service/horario.go`, `servicios/notificaciones` |
+| 9. Entrega final Kubernetes | Cluster Minikube: **3 microservicios × 3 ReplicaSets**, **mTLS** en gRPC (OpenSSL + Secrets, lab `K8_Lab`), **Kafka** (KRaft + `notificaciones`) y los **3 pilares**: logs (Loki), métricas (Prometheus), trazas (Jaeger/OTLP). | `k8s/`, `servicios/discovery/{tls,otel,logs}.go` |
 
-El REST sigue igual para el frontend (los navegadores no hablan gRPC). gRPC es la comunicacion **sincrona** entre servicios (pregunto y espero respuesta) y Kafka la **asincrona** (aviso que paso algo y sigo, quien le interese lo procesa despues).
+El REST sigue igual para el frontend (el navegador no habla gRPC). Tres canales:
 
-## Arquitectura
+1. **REST / JSON** — la página contra nginx. Síncrono.
+2. **gRPC** — `inscripciones` pregunta a `alumnos` y `materias` antes de inscribir. Síncrono. En Compose eso pasa por nginx `:9000`. En Kubernetes va directo a `alumnos:9090` / `materias:9090` con **mTLS**.
+3. **Kafka** — después de guardar el alta se publica `inscripcion.creada`. Quien escuche (notificaciones, materias/cupos, etc.) reacciona después. El `201` **no espera** a Kafka.
+
+Un alta en corto: `POST /inscripciones` → nginx → inscripciones → gRPC GetAlumno / GetMateria / MateriaPerteneceACarrera → empalme → `SELECT FOR UPDATE` del cupo → INSERT → evento Kafka → `201`.
+
+## Kubernetes (entrega final)
+
+Esto es lo que se presenta. Sigue el lab [`K8_Lab`](https://github.com/Robinthatdoesnotsuck/DistributedSystemsPresentations2/tree/main/K8_Lab) y las [notas de Deployments / Services](https://robinthatdoesnotsuck.github.io/ClassesNotes/Distributed_Systems/First_steps.html).
+
+### Qué hay en el cluster (`namespace horarios`)
+
+| Recurso | Qué es |
+|---|---|
+| `alumnos`, `materias`, `inscripciones` | 3 microservicios × **3 réplicas**. El Deployment crea el ReplicaSet; no se escribe el RS a mano. |
+| `postgres` | Una réplica. Schema y semilla en `database/schema.sql`. |
+| `gateway` | nginx REST. NodePort **30080**. Prefijos `/alumnos`, `/materias`, `/inscripciones`, `/notificaciones`. |
+| `frontend` | Página estática. NodePort **30000**. |
+| `kafka` | Un broker KRaft (imagen `apache/kafka:4.0.0`, igual que Compose). Tópicos: `alumnos.eventos`, `materias.eventos`, `inscripciones.eventos`, `espera.eventos`. |
+| `notificaciones` | 1 réplica. Consume Kafka. `GET /notificaciones`. |
+| `prometheus` + `grafana` | Métricas (`GET /metrics`). Grafana **30300** (admin/admin). |
+| `loki` + `promtail` | Logs JSON. |
+| `jaeger` | Trazas OTLP. UI **30686**. |
+
+Consul **no** va: el Service DNS es el catálogo (`CONSUL_HTTP_ADDR=off`). Lista de espera, auditoría y Kafka UI **no** van (memoria). El código sigue; se ven con Compose.
+
+gRPC **no** pasa por nginx. `inscripciones` llama `alumnos:9090` y `materias:9090` con mTLS (TLS 1.3, `RequireAndVerifyClientCert`, Secret montado en `/etc/ssl/certs/grpc`), igual que el cliente/servidor del lab. No se usa Istio.
+
+```
+navegador
+  -> frontend :30000
+  -> gateway nginx :30080
+        /alumnos         -> alumnos ×3      :8080
+        /materias        -> materias ×3     :8080
+        /inscripciones   -> inscripciones ×3 :8080
+        /notificaciones  -> notificaciones  :8080
+
+inscripciones --gRPC mTLS--> alumnos:9090
+inscripciones --gRPC mTLS--> materias:9090
+los tres --SQL--> postgres
+los tres --eventos--> kafka:9092 --> notificaciones
+```
+
+### Cómo se levanta
+
+Hace falta: Docker Desktop, Minikube, kubectl y OpenSSL (el de Git). Desde la **raíz** del repo:
+
+```
+powershell -ExecutionPolicy Bypass -File k8s\deploy.ps1
+```
+
+Eso genera certificados, construye las imágenes (`docker build` + `minikube image load`; `imagePullPolicy: Never`), crea Secrets/ConfigMaps y aplica los YAML. Espera a Kafka, a los tópicos (`job/kafka-init`) y a los rollouts.
+
+En **Windows + Minikube con driver Docker** la IP `192.168.49.2` no se alcanza. Deja **este túnel abierto** mientras presentas:
+
+```
+powershell -ExecutionPolicy Bypass -File k8s\tunel.ps1
+```
+
+| Qué | URL |
+|---|---|
+| Página | http://127.0.0.1:30000 |
+| API / heartbeat | http://127.0.0.1:30080/heartbeat |
+| Notificaciones (Kafka) | http://127.0.0.1:30080/notificaciones |
+| Grafana (métricas + logs) | http://127.0.0.1:30300  (admin / admin) |
+| Jaeger (trazas) | http://127.0.0.1:30686 |
+
+Cuenta: `0250947@up.edu.mx` / `emilianoguillen90`.
+
+### Qué mirar en la revisión
+
+```
+kubectl -n horarios get deploy,rs,pods
+```
+
+Tiene que verse **3/3** en alumnos, materias e inscripciones, un ReplicaSet por Deployment con DESIRED=3, y los pods `kafka` y `notificaciones` en Running.
+
+mTLS (igual que en clase):
+
+```
+kubectl -n horarios logs -l app=alumnos --tail=20
+```
+
+Debe salir `mtls: servidor gRPC con certificados de /etc/ssl/certs/grpc`. Después de un alta, alumnos registra `GetAlumno` y materias `GetMateria` / `MateriaPerteneceACarrera` con el **mismo** `trace_id`.
+
+Kafka: al inscribir, en inscripciones sale `kafka: publicado inscripcion.creada`. Luego `GET /notificaciones` trae el aviso.
+
+Balanceo REST: varias veces `GET /alumnos/1` y el header `X-Instance-Id` cambia entre los tres pods (el gateway va sin keepalive para que kube-proxy reparta).
+
+Jaeger: servicio `inscripciones`, un POST con hijos GetAlumno, GetMateria, MateriaPerteneceACarrera.
+
+### Apagar
+
+```
+kubectl delete namespace horarios
+minikube stop
+```
+
+Más detalle: [`k8s/README.md`](k8s/README.md).
+
+---
+
+Lo que sigue es **Docker Compose** (Consul, gRPC por nginx :9000, Kafka UI, espera, auditoría) y las pruebas de esas entregas.
+
+## Arquitectura (Compose)
+
+Así está `docker-compose.yml` (entregas 1–8). El de Kubernetes está más abajo.
 
 ```
 navegador -> frontend (nginx estatico, :3000)
@@ -66,13 +190,13 @@ grpcurl   -> load_balancer :9000  (gRPC/HTTP2) --+--> upstreams armados con el c
 | 9092 | Kafka (solo dentro de la red de Docker, `kafka:9092`) |
 | 8080 / 9090 | REST / gRPC de cada replica (solo dentro de la red de Docker) |
 
-## Como esta armado
+## Cómo está armado (carpetas)
 
 - `frontend/` la pagina que ves (HTML + CSS + JS, sin frameworks). Esta en el puerto 3000 y le pide todo al gateway nginx (`http://localhost:8000`). Tiene tres apartados: **Mi horario** (calendario semanal y resumen), **Agregar materias** (busqueda, filtros y cupos) y **Lista de espera**. Revisa los avisos del alumno cada 6 segundos.
 - `load_balancer/` el gateway nginx (contenedor propio). Es el unico punto de entrada, para REST (:8000) y para gRPC (:9000). Reparte con round robin entre las replicas **healthy** que Consul tiene en el catalogo. Ver "Gateway nginx".
 - `servicios/proto/` los contratos protobuf (`materias.proto`, `alumnos.proto`, `inscripciones.proto`) y `generar.ps1` para regenerar el codigo.
 - `servicios/pb/` el codigo Go generado a partir de los `.proto` (modulo `horarios/pb`). Lo usan los tres servicios.
-- `servicios/discovery/` libreria compartida en Go: levanta REST + gRPC, registra y da de baja en Consul (HTTP y gRPC), health check, interceptor gRPC.
+- `servicios/discovery/` librería compartida: levanta REST + gRPC, Consul (si no está `off`), `/metrics`, logs JSON, OTLP y **mTLS** (`tls.go`).
 - `servicios/mensajeria/` libreria compartida en Go para Kafka: el sobre de los eventos, los nombres de los topicos, el productor asincrono y el consumidor con grupo. Modulo `horarios/mensajeria`.
 - `servicios/alumnos` login, crear alumno y la lista de carreras. Expone `AlumnosService`. **Publica `alumno.creado`** en Kafka.
 - `servicios/materias` las materias. Solo te ensena las de tu carrera (y el tronco comun). Expone `MateriasService`. **Consume** `inscripciones.eventos` (paquete `cupos/`) y **publica** `materia.cupo_agotado` / `materia.cupo_liberado`.
@@ -81,16 +205,15 @@ grpcurl   -> load_balancer :9000  (gRPC/HTTP2) --+--> upstreams armados con el c
 - `servicios/espera` **lista de espera** (tabla `lista_espera`, que crea solo). `POST /espera` anota al alumno en una materia llena (validando por gRPC que exista, sea de su carrera y de verdad este llena), `GET /espera?alumno_id=` muestra su lugar y `DELETE /espera/{id}` lo saca. **Consume** `materia.cupo_liberado` y **publica** `espera.registrada` / `espera.promovida` / `espera.descartada` / `espera.cancelada` en `espera.eventos`.
 - `servicios/auditoria` **bitacora permanente**: lee los tres topicos y guarda cada evento en Postgres (tabla `auditoria_eventos`, que crea solo). 2 replicas en el mismo grupo de Kafka. Se consulta con `GET /auditoria` y `GET /auditoria/resumen`.
 - `observabilidad/` configuracion de **Prometheus** (descubre las replicas en Consul) y de **Grafana** (datasource y dashboard ya provisionados). Todos los servicios exponen `GET /metrics` (lo agrega la libreria `discovery`, sin tocar el codigo de cada servicio).
-- `docs/` `openapi.yaml` (la API REST, la sirve Swagger UI en :8081) y `EXPLICACION_COMPLETA.md` (el proyecto explicado a detalle, para exponerlo).
+- `docs/` `openapi.yaml` (API REST, Swagger UI en Compose :8081), PDF/Word de la entrega (`Docs_0250947_Emiliano_Guillen.pdf`).
 - `database/schema.sql` la base: tablas y los datos de prueba (alumnos, materias, horarios).
 - `mlb/` el middleware en Go de una entrega anterior. No se usa en el compose; queda como referencia.
 - `probar.ps1` el script de pruebas automaticas.
+- `k8s/` manifiestos, Kafka, mTLS (`certs.ps1`), `deploy.ps1` y `tunel.ps1`. PDF/Word: `docs/Docs_0250947_Emiliano_Guillen.pdf`.
 
 Cada servicio de negocio (`alumnos`, `materias`, `inscripciones`) corre 3 veces. En total son 9 backends + `auditoria` (2 replicas) + `notificaciones` (1 replica) + `espera` (1 replica) + Kafka (+ un contenedor efimero que crea los topicos) + Kafka UI + Consul + Prometheus + Grafana + el exporter de nginx + Swagger UI + el gateway nginx + Postgres + el frontend (24 contenedores).
 
-Si quieres entender todo a fondo (que es cada pieza, como se conectan y como explicarlas), lee [`docs/EXPLICACION_COMPLETA.md`](docs/EXPLICACION_COMPLETA.md).
-
-## Que necesitas
+## Qué necesitas (Compose)
 
 - Windows 10/11 (yo lo probe aqui). Mac y Linux tambien sirven, el compose es el mismo.
 - Docker Desktop con el motor prendido. Compose ya viene incluido.
@@ -100,7 +223,7 @@ Si quieres entender todo a fondo (que es cada pieza, como se conectan y como exp
 
 No hace falta instalar Go ni Node ni Postgres para correr el sistema. Docker baja las imagenes y construye todo.
 
-## Como se instala y se corre
+## Cómo se instala y se corre (Compose)
 
 Con `docker-compose.yml` basta. Ahi estan Consul, Postgres, Kafka (y la creacion de sus topicos), Kafka UI, las 9 replicas, `notificaciones`, el gateway nginx y el frontend. No hay que levantar nada a mano ni correr otro script.
 
@@ -242,7 +365,7 @@ El gateway nginx escucha gRPC (HTTP/2) en `:9000` y enruta por el nombre del ser
 
 Los upstreams los arma `consul-template` con los servicios `*-grpc` que estan `passing`, igual que con el REST. Hay round robin, reintento en otra replica si una no conecta (`grpc_next_upstream`) y `zone` de memoria compartida en los upstreams para que el round robin sea global entre los workers de nginx.
 
-Las llamadas entre servicios tambien pasan por ahi: `inscripciones` conecta a `load_balancer:9000` (variable `GRPC_GATEWAY_ADDR`), no a una IP ni a una replica concreta. Asi todo el trafico gRPC se balancea y respeta lo que Consul considera healthy.
+En **Compose**, las llamadas entre servicios también pasan por ahí: `inscripciones` conecta a `load_balancer:9000` (`GRPC_GATEWAY_ADDR`). En **Kubernetes** no: habla `alumnos:9090` y `materias:9090` con mTLS (`GRPC_ALUMNOS_ADDR` / `GRPC_MATERIAS_ADDR`). El DNS del Service reparte entre las 3 réplicas.
 
 ### Regenerar el codigo protobuf
 
@@ -512,9 +635,11 @@ REST:  HTTP/1.1 503 Service Unavailable
 | 23 | Health gRPC | `SERVING` | OK |
 | 24 | `materias` caido | `Unavailable` / 503, sin guardar nada | OK |
 
-## Kafka (cola de mensajeria asincrona)
+## Kafka (cola de mensajería asíncrona)
 
-### Para que sirve aqui
+En **Kubernetes** también hay Kafka: un pod `kafka`, tópicos creados por el Job `kafka-init`, `KAFKA_BROKERS=kafka:9092` en los backends y el consumidor `notificaciones` (`GET /notificaciones` por el gateway :30080). Lo de **Kafka UI (:8090), espera y auditoría** es solo Compose.
+
+### Para qué sirve aquí
 
 gRPC sirve cuando un servicio **necesita la respuesta** de otro para seguir (por ejemplo `inscripciones` necesita saber si la materia es de la carrera del alumno). Kafka sirve para lo contrario: un servicio **avisa que algo ya paso** y sigue con su vida; los que se interesen lo procesan despues, a su ritmo. Si quien escucha esta caido o lento, el servicio que publica no se entera ni se frena.
 
@@ -578,7 +703,7 @@ Este flujo encadena eventos: `inscripcion.creada` -> (materias) -> `materia.cupo
 - **Grupos de consumidores.** Las 3 replicas de `materias` comparten el grupo `materias-cupos`, asi cada evento lo procesa **una sola replica** y las particiones se reparten (prueba K4). `notificaciones` es un grupo aparte, por eso recibe **todos** los eventos aunque `materias` tambien los lea.
 - **Primer arranque.** Los consumidores empiezan desde el principio del topico (`FirstOffset`) si el grupo es nuevo, asi no se pierde lo publicado antes de que se unieran.
 - **Reconexion.** Si Kafka no esta, productor y consumidores no tumban el servicio: los consumidores reintentan cada 2 s y se vuelven a unir al grupo solos (prueba K8).
-- Si `KAFKA_BROKERS` esta vacio, el productor queda desactivado (no-op); sirve para correr un servicio suelto sin Kafka.
+- Si `KAFKA_BROKERS` está vacío o es `off`, el productor no hace nada. En el cluster **no** va en off: vale `kafka:9092`.
 
 ### Limitaciones (conocidas)
 
@@ -791,7 +916,17 @@ docker start monolito_tarea_1-servicio_materias_2-1
 
 ## Si algo sale mal
 
-- Puerto 3000, 8000, 9000, 8500 u 8090 ocupado: cierra lo que lo este usando (otro compose, otra app).
+Kubernetes:
+
+- La página en :30000 no carga o `Failed to fetch`: el túnel se cayó (pasa si se reinicia un pod). Vuelve a correr `k8s\tunel.ps1`. Tienen que estar **30000 y 30080**.
+- `192.168.49.2` no abre: en Windows con driver Docker es normal. Usa el túnel, no el NodePort crudo.
+- Kafka no arranca o el Job `kafka-init` no termina: `kubectl -n horarios logs deploy/kafka` y `kubectl -n horarios logs job/kafka-init`. Minikube necesita RAM; el heap del broker está en 256 MB.
+- Alta 201 pero `GET /notificaciones` vacío: espera 2–3 s y recarga. Si en los logs de inscripciones no sale `kafka: publicado`, el productor no está hablando con `kafka:9092`.
+- `minikube image build` no deja imagen: es el bug de containerd. `deploy.ps1` usa `docker build` + `minikube image load`.
+
+Compose:
+
+- Puerto 3000, 8000, 9000, 8500 u 8090 ocupado: cierra lo que lo esté usando (otro compose, otra app).
 - Los servicios no arrancan y `docker compose ps` muestra `kafka_init` fallido o `kafka` sin `healthy`: Kafka tarda 20-40 s la primera vez. Mira `docker compose logs kafka kafka_init`. Los backends esperan a que `kafka_init` termine bien.
 - `GET /notificaciones` devuelve `[]`: aun no ha pasado ningun evento desde que arranco `notificaciones` (la lista esta en memoria). Crea un alumno o da de alta/baja una materia y vuelve a consultar. Si se reinicia el servicio la lista empieza vacia.
 - Hice una alta y no llego la notificacion: mira `docker compose logs servicio_inscripciones_1 servicio_inscripciones_2 servicio_inscripciones_3` por `kafka: ERROR publicando`. Si Kafka estaba caido en ese momento, el evento se perdio (no hay outbox).

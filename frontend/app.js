@@ -1,6 +1,20 @@
 "use strict";
 
-const API = "http://localhost:8000";
+const API = (function () {
+    if (window.HORARIOS_API) {
+        return window.HORARIOS_API;
+    }
+    const host = window.location.hostname;
+    const puerto = window.location.port;
+    // Kubernetes: NodePort o tunel kubectl (tambien en 127.0.0.1:30000).
+    if (puerto === "30000" || puerto === "30080") {
+        return window.location.protocol + "//" + host + ":30080";
+    }
+    if (host === "localhost" || host === "127.0.0.1") {
+        return "http://localhost:8000";
+    }
+    return "http://localhost:8000";
+})();
 const CLAVE_ALUMNO = "alumno_id";
 
 const DIAS = ["Lunes", "Martes", "Miercoles", "Jueves", "Viernes"];
@@ -1131,7 +1145,20 @@ window.addEventListener("hashchange", function () {
     }
 });
 
+function enlacesPie() {
+    const pie = document.getElementById("pie-links");
+    if (!pie) return;
+    const puerto = window.location.port;
+    if (puerto !== "30000" && puerto !== "30080") return;
+    const base = window.location.protocol + "//" + window.location.hostname;
+    pie.innerHTML =
+        "<a href=\"" + base + ":30080/heartbeat\" target=\"_blank\" rel=\"noopener\">API</a>" +
+        "<a href=\"" + base + ":30300\" target=\"_blank\" rel=\"noopener\">Grafana</a>" +
+        "<a href=\"" + base + ":30686\" target=\"_blank\" rel=\"noopener\">Jaeger</a>";
+}
+
 async function iniciar() {
+    enlacesPie();
     const guardado = localStorage.getItem(CLAVE_ALUMNO);
     if (!guardado) {
         mostrarLogin();

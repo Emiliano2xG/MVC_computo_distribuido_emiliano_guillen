@@ -13,8 +13,8 @@ import (
 )
 
 func brokers() []string {
-	v := strings.TrimSpace(os.Getenv("KAFKA_BROKERS"))
-	if v == "" {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("KAFKA_BROKERS")))
+	if v == "" || v == "off" || v == "disabled" || v == "-" {
 		return nil
 	}
 	return strings.Split(v, ",")

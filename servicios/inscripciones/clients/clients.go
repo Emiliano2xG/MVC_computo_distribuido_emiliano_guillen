@@ -1,41 +1,58 @@
 // Package clients tiene los clientes gRPC con los que inscripciones habla con
-// los otros servicios. Todas las llamadas salen hacia el load balancer
-// (nginx, puerto 9000), que las enruta por el nombre del servicio gRPC hacia
-// una replica healthy segun Consul. Este servicio no conoce ninguna IP.
+// los otros servicios.
+//
+// En Docker Compose todas las llamadas salen hacia el load balancer
+// (nginx :9000). En Kubernetes cada destino es un Service DNS con mTLS
+// (GRPC_ALUMNOS_ADDR / GRPC_MATERIAS_ADDR + TLS_CERT_DIR).
 package clients
 
 import (
-	"os"
-
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"horarios/discovery"
 
 	alumnospb "horarios/pb/alumnos"
 	materiaspb "horarios/pb/materias"
+
+	"google.golang.org/grpc"
 )
 
 type Clients struct {
 	Alumnos  alumnospb.AlumnosServiceClient
 	Materias materiaspb.MateriasServiceClient
-	conn     *grpc.ClientConn
+	conns    []*grpc.ClientConn
 }
 
-// New abre la conexion (perezosa) hacia el gateway gRPC.
-// Direccion: GRPC_GATEWAY_ADDR, por defecto load_balancer:9000.
 func New() (*Clients, error) {
-	addr := os.Getenv("GRPC_GATEWAY_ADDR")
-	if addr == "" {
-		addr = "load_balancer:9000"
-	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	alumnosAddr := discovery.AddrOrGateway("GRPC_ALUMNOS_ADDR")
+	materiasAddr := discovery.AddrOrGateway("GRPC_MATERIAS_ADDR")
+
+	alumnosConn, err := discovery.Dial(alumnosAddr)
 	if err != nil {
 		return nil, err
 	}
-	return &Clients{
-		Alumnos:  alumnospb.NewAlumnosServiceClient(conn),
-		Materias: materiaspb.NewMateriasServiceClient(conn),
-		conn:     conn,
-	}, nil
+	c := &Clients{
+		Alumnos: alumnospb.NewAlumnosServiceClient(alumnosConn),
+		conns:   []*grpc.ClientConn{alumnosConn},
+	}
+	if materiasAddr == alumnosAddr {
+		c.Materias = materiaspb.NewMateriasServiceClient(alumnosConn)
+		return c, nil
+	}
+	materiasConn, err := discovery.Dial(materiasAddr)
+	if err != nil {
+		alumnosConn.Close()
+		return nil, err
+	}
+	c.Materias = materiaspb.NewMateriasServiceClient(materiasConn)
+	c.conns = append(c.conns, materiasConn)
+	return c, nil
 }
 
-func (c *Clients) Close() error { return c.conn.Close() }
+func (c *Clients) Close() error {
+	var err error
+	for _, conn := range c.conns {
+		if e := conn.Close(); e != nil {
+			err = e
+		}
+	}
+	return err
+}

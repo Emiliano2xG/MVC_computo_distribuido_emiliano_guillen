@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<title>Horarios UP — 0250947</title>
+<style>
+  @page { size: A4; margin: 22mm 20mm; }
+  body { font-family: Arial, Helvetica, sans-serif; font-size: 12pt; line-height: 1.45; color: #000; max-width: 170mm; margin: 0 auto; text-align: justify; }
+  h2 { font-family: "Times New Roman", Times, serif; font-size: 14pt; font-weight: bold; margin: 16px 0 6px; text-align: left; }
+  h3 { font-family: "Times New Roman", Times, serif; font-size: 13pt; font-weight: bold; margin: 12px 0 4px; text-align: left; }
+  p { margin: 0 0 8px; }
+  ol, ul { margin: 0 0 8px 22px; padding: 0; }
+  li { margin: 4px 0; text-align: justify; }
+  code { font-family: Arial, Helvetica, sans-serif; font-size: 12pt; }
+  pre { font-family: Arial, Helvetica, sans-serif; font-size: 12pt; margin: 6px 0 10px; white-space: pre-wrap; text-align: left; }
+</style>
+</head>
+<body>
+
+<p>Emiliano Guillén — 0250947<br/>
+Cómputo Distribuido — Universidad Panamericana<br/>
+Horarios UP, documentación técnica, versión 10</p>
+
+<h2>Qué es</h2>
+<p>
+Página para armar el horario del semestre. Entras con el correo de la UP, ves las materias de tu carrera, te inscribes o te das de baja. El cupo y los empalmes los valida el servidor, no la página: aunque alguien arme la petición a mano, inscripciones vuelve a preguntar a los otros servicios y a la base.
+</p>
+<p>
+Empezó como un solo programa y lo fui cortando por entregas. Quedaron tres servicios en Go (alumnos, materias, inscripciones), un nginx adelante, Consul, gRPC y Kafka. Esta entrega es Kubernetes: Minikube, tres réplicas por servicio, mTLS en gRPC como en el lab, y logs / métricas / trazas.
+</p>
+<p>
+Cuenta de prueba: <code>0250947@up.edu.mx</code> / <code>emilianoguillen90</code>, carrera IDC. Está en <code>database/schema.sql</code> junto con otras cuentas y el catálogo.
+</p>
+
+<h2>De qué habla cada pieza</h2>
+<p>
+El navegador nunca llama a un pod. Carga el HTML desde el frontend (nginx estático, puerto 30000) y las peticiones JSON van al gateway (nginx, puerto 30080). Ese nginx mira el prefijo de la URL y la manda al Service correspondiente: <code>/alumnos</code>, <code>/materias</code> o <code>/inscripciones</code>.
+</p>
+<p>
+Cada backend escucha dos puertos. El 8080 es HTTP, que es lo que usa la página. El 9090 es gRPC, que es lo que usan los servicios entre ellos. Los contratos están en <code>servicios/proto/</code> (alumnos.proto, materias.proto, inscripciones.proto) y el código generado en <code>servicios/pb/</code>.
+</p>
+<p>
+Hay dos formas de hablarse. REST es síncrono hacia afuera: el navegador pregunta y espera JSON. gRPC es síncrono entre servicios: inscripciones pregunta “¿este alumno existe y de qué carrera es?” y espera la respuesta antes de seguir. Kafka es asíncrono: después de un alta se publica <code>inscripcion.creada</code> y quien esté escuchando reacciona después. En el cluster hay un broker Kafka (KRaft, un pod, igual que en Compose), tópicos por servicio, y el consumidor <code>notificaciones</code>. Los tres backends apuntan a <code>KAFKA_BROKERS=kafka:9092</code>. El 201 del alta no espera a Kafka: primero se guarda en Postgres y luego se publica el evento.
+</p>
+<p>
+Postgres es una sola base (<code>horarios_db</code>) para los tres. Las tablas son carreras, alumnos, materias, carrera_materias (qué materia va con qué carrera) e inscripciones. El cupo vive en <code>materias.cupo</code>; los ocupados se cuentan con las filas de inscripciones en estado <code>inscrita</code>, no con un contador aparte.
+</p>
+
+<h2>Cómo entra el alumno</h2>
+<p>
+En <code>frontend/app.js</code> la constante API se arma así: si la página está en el puerto 30000 o 30080, las peticiones van a <code>http://ese-host:30080</code>. Si está en localhost sin esos puertos, va a <code>http://localhost:8000</code> (Compose). Por eso el túnel tiene que dejar 30000 y 30080 a la vez.
+</p>
+<p>
+El login es <code>POST /alumnos/login</code> con correo y password. nginx lo manda a una de las tres réplicas de alumnos. Esa réplica busca la fila en Postgres. Si coincide, responde el alumno (id, nombre, matrícula, carrera). La página guarda el id en localStorage y pide el horario (<code>GET /inscripciones?alumno_id=</code>) y el catálogo (<code>GET /materias?carrera_id=</code>).
+</p>
+<p>
+El catálogo no trae materias de otra carrera. materias hace join con <code>carrera_materias</code> y además incluye tronco común. El horario trae nombre, clave, profesor, días y hora porque inscripciones hace join con materias al listar.
+</p>
+
+<h2>Qué pasa cuando se inscribe una materia</h2>
+<p>
+La página manda <code>POST /inscripciones</code> con <code>alumno_id</code> y <code>materia_id</code>. nginx lo deja en un pod de inscripciones. A partir de ahí el controller REST llama a <code>InscripcionService.Inscribir</code> (<code>servicios/inscripciones/service/inscripcion_service.go</code>). El servidor gRPC llama a la misma función, así que REST y gRPC no tienen reglas distintas.
+</p>
+<p>
+Cada llamada gRPC de inscripciones hacia afuera dura como máximo 3 segundos y lleva el header <code>x-caller</code> con el nombre del pod, para que en los logs de alumnos o materias se vea quién preguntó.
+</p>
+
+<ol>
+  <li>
+    GetAlumno. inscripciones abre un cliente gRPC a <code>alumnos:9090</code> (variable <code>GRPC_ALUMNOS_ADDR</code>). Si el alumno no existe, alumnos responde NOT_FOUND y el API sale 404. Si alumnos no está, UNAVAILABLE / DeadlineExceeded y el API sale 503. Si existe, se queda con el <code>carrera_id</code>.
+  </li>
+  <li>
+    GetMateria. Igual, contra <code>materias:9090</code>. Trae horario y días, que después se usan para el empalme. Si no existe, 404. Si materias está caído, 503.
+  </li>
+  <li>
+    MateriaPerteneceACarrera. Manda materia_id y el carrera_id del alumno. Si responde false, inscripciones no guarda nada y el API sale 403 (“esa materia no es de tu carrera”). Esto no se fía de lo que haya filtrado la página.
+  </li>
+  <li>
+    Empalme. Carga lo que el alumno ya tiene inscrito. Las cursadas no ocupan horario. Compara la materia nueva contra cada inscrita con <code>Empalman</code> en <code>horario.go</code>: convierte “07:00-08:30” a minutos, mira si los rangos se cruzan (si una termina a las 8:30 y la otra empieza a las 8:30 no cuenta) y si comparten al menos un día (“Lunes y Miercoles”). Si cruzan, 409 con la clave de la materia con la que choca.
+  </li>
+  <li>
+    Guardar. <code>models.Create</code> abre una transacción. Primero mira si ya hay fila alumno+materia: si está cursada, 409; si ya está inscrita, 409. Luego <code>SELECT cupo FROM materias WHERE id = $1 FOR UPDATE</code>. Eso bloquea la fila de la materia hasta el COMMIT, así que las tres réplicas de inscripciones no pueden tomar el último lugar al mismo tiempo. Cuenta cuántas inscripciones hay en estado inscrita. Si ocupados &gt;= cupo, 409. Si hay lugar, INSERT con estado inscrita. El UNIQUE (alumno_id, materia_id) es la red de seguridad si dos peticiones se cuelan: Postgres tira 23505 y se traduce a “ya inscrito”.
+  </li>
+  <li>
+    Evento. Se publica <code>inscripcion.creada</code> en el tópico <code>inscripciones.eventos</code>. El servicio notificaciones lo lee y lo deja en <code>GET /notificaciones</code>. Si Kafka tardara, el 201 igual ya salió: el evento va por detrás.
+  </li>
+</ol>
+<p>
+El 201 trae el id de la inscripción. La página recarga el horario. El header <code>X-Instance-Id</code> trae el nombre del pod que atendió el REST (lo pone discovery). En gRPC el servidor manda el mismo dato como metadata <code>x-instance-id</code>; inscripciones lo imprime en el log (“atendio alumnos-xxx”).
+</p>
+
+<h3>Baja</h3>
+<p>
+<code>DELETE /inscripciones/{id}</code>. Si no existe, 404. Si el estado es cursada, 409 (no se puede borrar una materia ya cursada). Si está inscrita, se borra la fila y se publica <code>inscripcion.cancelada</code>. La lista de espera (servicio espera) no está en el cluster para no gastar más memoria; la baja sí se ve en el horario.
+</p>
+
+<h2>Los tres servicios</h2>
+<p>
+<b>alumnos.</b> Tablas alumnos y carreras. REST: login, alta de cuenta, GET por id, lista de carreras. gRPC: GetAlumno, Login, ListarCarreras. Es el dueño de “quién eres y de qué carrera”.
+</p>
+<p>
+<b>materias.</b> Tablas materias y carrera_materias. REST: listar (con filtro de carrera) y GET por id. gRPC: ListarMaterias, GetMateria, MateriaPerteneceACarrera. El número de inscritos que muestra el catálogo se calcula contando filas, no se guarda en materias.
+</p>
+<p>
+<b>inscripciones.</b> Tabla inscripciones. Es el orquestador: no tiene la carrera ni el catálogo, los pide. Código: controller REST en <code>controllers</code>, servidor gRPC en <code>grpcserver</code>, clientes en <code>clients</code> (Dial a alumnos y a materias), reglas en <code>service</code>, SQL en <code>models</code>.
+</p>
+<p>
+Lo que los tres comparten está en <code>servicios/discovery</code>. Cada main registra sus rutas HTTP y un callback que registra el servicio gRPC, y llama <code>discovery.Run</code>. Ahí se levantan el HTTP :8080 (con /health, /heartbeat, /metrics), el gRPC :9090, los interceptores de log y de traza, el mTLS si hay certificados, y el registro en Consul si <code>CONSUL_HTTP_ADDR</code> no es off.
+</p>
+<p>
+En Compose, inscripciones no marca IP de alumnos: habla con <code>load_balancer:9000</code> y nginx reparte el gRPC. En Kubernetes las variables son <code>GRPC_ALUMNOS_ADDR=alumnos:9090</code> y <code>GRPC_MATERIAS_ADDR=materias:9090</code>. El DNS del Service es el catálogo; Consul no hace falta.
+</p>
+
+<h2>Kafka</h2>
+<p>
+En el cluster hay un Deployment <code>kafka</code> (imagen apache/kafka:4.0.0, modo KRaft, un solo nodo, sin ZooKeeper), el mismo que en Compose. El Service se llama <code>kafka</code>, puerto 9092. Un Job <code>kafka-init</code> crea los tópicos <code>alumnos.eventos</code>, <code>materias.eventos</code>, <code>inscripciones.eventos</code> y <code>espera.eventos</code> (3 particiones, réplica 1).
+</p>
+<p>
+Los backends publican ahí: alumno creado, inscripción creada o cancelada, cupo agotado o liberado. <code>notificaciones</code> (1 réplica) consume esos tópicos y los sirve en <code>GET /notificaciones</code> por el gateway. Para demostrarlo: inscribes una materia y luego pides esa ruta; tiene que aparecer el aviso. En los logs de inscripciones sale <code>kafka: publicado inscripcion.creada</code>.
+</p>
+<p>
+El heap del broker está en 256 MB para que quepa junto con los nueve backends. No monté Kafka UI ni espera ni auditoría en Minikube.
+</p>
+
+<h2>Kubernetes</h2>
+<p>
+Namespace <code>horarios</code>. Tres Deployments de negocio con <code>replicas: 3</code>. El objeto que yo escribo es el Deployment; el ReplicaSet lo crea Kubernetes, igual que en las notas de clase. Con <code>kubectl -n horarios get rs</code> salen tres, cada uno DESIRED 3. Si un pod se muere, el ReplicaSet levanta otro con la misma imagen y el mismo Secret.
+</p>
+<p>
+Cada Deployment tiene un Service ClusterIP. kube-proxy reparte las conexiones nuevas entre los endpoints. nginx apunta a <code>alumnos:8080</code> etc., no a IPs. En el gateway no dejé keepalive hacia los backends (<code>Connection: close</code>). Con keepalive, nginx reusa el TCP y kube-proxy no vuelve a elegir pod: las doce peticiones caían en el mismo. Sin keepalive, <code>X-Instance-Id</code> va rotando entre las tres instancias.
+</p>
+<p>
+Frontend NodePort 30000, gateway NodePort 30080, Grafana 30300, Jaeger 30686. En Windows con driver Docker la IP 192.168.49.2 no responde desde el navegador. <code>k8s/tunel.ps1</code> hace port-forward a 127.0.0.1. Hay que dejarlo abierto mientras se presenta.
+</p>
+<p>
+Las imágenes se llaman <code>alumnos:latest</code>, <code>materias:latest</code>, <code>inscripciones:latest</code>, <code>notificaciones:latest</code>, <code>frontend:latest</code>, con <code>imagePullPolicy: Never</code>, como el Makefile del lab. En Minikube 1.39 con containerd, <code>minikube image build</code> terminaba en cero y la imagen no existía. <code>deploy.ps1</code> hace <code>docker build</code> y después <code>minikube image load</code>. Kafka se carga igual, desde <code>apache/kafka:4.0.0</code>.
+</p>
+<p>
+Postgres es un Deployment de una réplica, imagen postgres:16-alpine. El schema se mete como ConfigMap y el entrypoint lo corre en <code>/docker-entrypoint-initdb.d</code>. Usuario/contraseña de práctica: postgres / postgres.
+</p>
+<p>
+Readiness: HTTP GET /health en 8080. Liveness: /heartbeat. Kubernetes no manda tráfico a un pod que todavía no pudo hacer ping a la base.
+</p>
+
+<h2>mTLS</h2>
+<p>
+Solo cifra el gRPC entre pods, no el REST del navegador. El lab (K8_Lab) hace una CA con OpenSSL, un cert de servidor con el DNS del Service en el SAN, un cert de cliente, un Secret <code>tls.crt</code> / <code>tls.key</code> / <code>ca.crt</code>, montaje en <code>/etc/ssl/certs/grpc</code>, y en Go <code>tls.RequireAndVerifyClientCert</code> con TLS 1.3. Yo hice lo mismo, con un certificado por microservicio porque aquí cada uno es servidor y inscripciones además es cliente.
+</p>
+<p>
+<code>k8s/certs.ps1</code> crea la CA (RSA 4096, CN HorariosUP-CA) y para alumnos, materias e inscripciones una clave de 2048 firmada por esa CA. El SAN lleva <code>DNS:alumnos</code>, <code>DNS:alumnos.horarios.svc</code> y <code>DNS:alumnos.horarios.svc.cluster.local</code> (y lo mismo para los otros dos nombres). El EKU va con serverAuth y clientAuth. OpenSSL lo tomé del Git de Windows. Los .key no están en el repo.
+</p>
+<p>
+<code>deploy.ps1</code> crea los secrets <code>tls-alumnos</code>, <code>tls-materias</code> y <code>tls-inscripciones</code>. El pod monta el suyo en <code>/etc/ssl/certs/grpc</code>, solo lectura. <code>TLS_CERT_DIR</code> apunta ahí. Si la variable no está (Compose), gRPC sigue en claro hacia nginx:9000.
+</p>
+<p>
+En <code>tls.go</code> el servidor carga ca.crt, tls.crt y tls.key, exige certificado de cliente y lo verifica contra la CA. El cliente presenta el suyo, verifica al servidor contra la misma CA y pone <code>ServerName</code> igual al host del dial. Si marca <code>alumnos:9090</code>, el ServerName es <code>alumnos</code>, que es el SAN. Un cert de otra CA o una llamada en claro al 9090 no pasa el handshake. No usé Istio.
+</p>
+<p>
+Para demostrarlo, igual que en clase: <code>kubectl -n horarios logs -l app=alumnos --tail=20</code>. Tiene que salir <code>mtls: servidor gRPC con certificados de /etc/ssl/certs/grpc</code>. Después de un POST, en alumnos aparece GetAlumno con code=OK y un trace_id; en materias GetMateria y MateriaPerteneceACarrera con el mismo id. Si el mTLS fallara, inscripciones contestaría 503 y esas líneas no existirían.
+</p>
+
+<h2>Logs, métricas y trazas</h2>
+<p>
+El laboratorio no trae stack de observabilidad. El enunciado pide los tres pilares. Todo sale de discovery, no copié interceptores en cada servicio.
+</p>
+<p>
+Logs: con <code>LOG_FORMAT=json</code> cada línea lleva fecha, pod y mensaje. El interceptor gRPC agrega <code>trace_id</code>. La forma de enseñarlos en la revisión es <code>kubectl logs</code>. Promtail lee <code>/var/log/pods</code> en el nodo y los manda a Loki; Grafana puede consultarlos, no es obligatorio para demostrar el pilar.
+</p>
+<p>
+Métricas: discovery envuelve HTTP y gRPC y expone <code>GET /metrics</code>. Prometheus raspa los pods con la anotación <code>prometheus.io/scrape</code>. Tienen que salir 9 targets en up (3+3+3). Grafana está en 30300, usuario admin, contraseña admin.
+</p>
+<p>
+Trazas: el mínimo es ese trace_id en el log. Con un POST se ve el mismo id en inscripciones, alumnos y materias. Si existe <code>OTEL_EXPORTER_OTLP_ENDPOINT=jaeger:4318</code>, el interceptor de cliente inyecta el contexto en el metadata gRPC y el de servidor lo extrae, así que Jaeger dibuja un POST /inscripciones con hijos GetAlumno, GetMateria y MateriaPerteneceACarrera. Jaeger no se vio en clase; el equivalente del lab es el log. UI en 30686.
+</p>
+
+<h2>Cómo se levanta</h2>
+<p>Docker Desktop, Minikube, kubectl y OpenSSL (el de Git). Desde la raíz:</p>
+<pre>powershell -ExecutionPolicy Bypass -File k8s\deploy.ps1
+powershell -ExecutionPolicy Bypass -File k8s\tunel.ps1</pre>
+<p>
+Página: http://127.0.0.1:30000<br/>
+API: http://127.0.0.1:30080/heartbeat<br/>
+Grafana: http://127.0.0.1:30300<br/>
+Jaeger: http://127.0.0.1:30686
+</p>
+<pre>kubectl -n horarios get deploy,rs,pods</pre>
+<p>
+Tiene que verse 3/3 en alumnos, materias e inscripciones. Un POST de prueba: alumno_id 1, materia_id 46 (Interfaces Hombre-Máquina, IDC). En una corrida respondió 201 con id 92. Para borrar: <code>kubectl delete namespace horarios</code>.
+</p>
+<p>
+Compose (Consul, lista de espera, auditoría, Kafka UI): <code>docker compose up --build -d</code>. Página en :3000, API en :8000.
+</p>
+
+<h2>Qué dejé fuera a propósito</h2>
+<p>
+Certificados de laboratorio: CA propia, un año, sin rotación. El REST público va en HTTP. Consul, lista de espera y auditoría no están en Minikube (memoria). Kafka sí: un broker y notificaciones. Las contraseñas del schema van en claro porque es semilla de práctica.
+</p>
+
+<h2>Archivos</h2>
+<p>
+Backends: <code>servicios/alumnos</code>, <code>materias</code>, <code>inscripciones</code>. Alta: <code>servicios/inscripciones/service/inscripcion_service.go</code>. Empalme: <code>horario.go</code>. Cupo: <code>models/inscripcion_model.go</code>. Contratos: <code>servicios/proto</code>. mTLS / logs / métricas / OTLP: <code>servicios/discovery</code>. Kafka: <code>servicios/mensajeria</code>, <code>k8s/kafka.yaml</code>, consumidor en <code>servicios/notificaciones</code>. Cluster: <code>k8s/</code>. Página: <code>frontend/</code>. Datos: <code>database/schema.sql</code>.
+</p>
+<p>
+Notas de clase: https://robinthatdoesnotsuck.github.io/ClassesNotes/Distributed_Systems/First_steps.html
+</p>
+<p>
+Lab: https://github.com/Robinthatdoesnotsuck/DistributedSystemsPresentations2 (K8_Lab).
+</p>
+
+</body>
+</html>

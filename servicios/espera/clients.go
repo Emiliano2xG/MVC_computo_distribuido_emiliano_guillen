@@ -2,12 +2,11 @@ package main
 
 import (
 	"context"
-	"os"
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"horarios/discovery"
 
 	alumnospb "horarios/pb/alumnos"
 	inscpb "horarios/pb/inscripciones"
@@ -26,11 +25,8 @@ type Clients struct {
 }
 
 func NewClients(caller string) (*Clients, error) {
-	addr := os.Getenv("GRPC_GATEWAY_ADDR")
-	if addr == "" {
-		addr = "load_balancer:9000"
-	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	addr := discovery.GatewayAddr()
+	conn, err := discovery.Dial(addr)
 	if err != nil {
 		return nil, err
 	}

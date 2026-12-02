@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inscripciones
+  namespace: horarios
+  labels:
+    app: inscripciones
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: inscripciones
+  template:
+    metadata:
+      labels:
+        app: inscripciones
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      containers:
+        - name: inscripciones
+          image: inscripciones:latest
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: grpc
+              containerPort: 9090
+          env:
+            - name: INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CONSUL_HTTP_ADDR
+              value: "off"
+            - name: DB_HOST
+              value: postgres
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_USER
+              value: postgres
+            - name: DB_PASSWORD
+              value: postgres
+            - name: DB_NAME
+              value: horarios_db
+            - name: TLS_CERT_DIR
+              value: /etc/ssl/certs/grpc
+            - name: GRPC_ALUMNOS_ADDR
+              value: alumnos:9090
+            - name: GRPC_MATERIAS_ADDR
+              value: materias:9090
+            - name: LOG_FORMAT
+              value: json
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: jaeger:4318
+            - name: KAFKA_BROKERS
+              value: kafka:9092
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/ssl/certs/grpc
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 8
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /heartbeat
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+      volumes:
+        - name: tls
+          secret:
+            secretName: tls-inscripciones
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inscripciones
+  namespace: horarios
+spec:
+  selector:
+    app: inscripciones
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: grpc
+      port: 9090
+      targetPort: grpc

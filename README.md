@@ -21,7 +21,7 @@ No corras los dos a la vez: pelean puertos y Docker.
 | Kafka | Sí: un broker + `notificaciones` | Sí: broker + UI + espera + auditoría |
 | Consul | Apagado (`CONSUL_HTTP_ADDR=off`) | Sí, UI en :8500 |
 
-Documentación de entrega: [`docs/Docs_0250947_Emiliano_Guillen.pdf`](docs/Docs_0250947_Emiliano_Guillen.pdf) (también `.docx`). Detalle del cluster: [`k8s/README.md`](k8s/README.md).
+Detalle del cluster: [`k8s/README.md`](k8s/README.md).
 
 ## Evolucion del proyecto (se acumula hacia la entrega final)
 
@@ -205,11 +205,11 @@ grpcurl   -> load_balancer :9000  (gRPC/HTTP2) --+--> upstreams armados con el c
 - `servicios/espera` **lista de espera** (tabla `lista_espera`, que crea solo). `POST /espera` anota al alumno en una materia llena (validando por gRPC que exista, sea de su carrera y de verdad este llena), `GET /espera?alumno_id=` muestra su lugar y `DELETE /espera/{id}` lo saca. **Consume** `materia.cupo_liberado` y **publica** `espera.registrada` / `espera.promovida` / `espera.descartada` / `espera.cancelada` en `espera.eventos`.
 - `servicios/auditoria` **bitacora permanente**: lee los tres topicos y guarda cada evento en Postgres (tabla `auditoria_eventos`, que crea solo). 2 replicas en el mismo grupo de Kafka. Se consulta con `GET /auditoria` y `GET /auditoria/resumen`.
 - `observabilidad/` configuracion de **Prometheus** (descubre las replicas en Consul) y de **Grafana** (datasource y dashboard ya provisionados). Todos los servicios exponen `GET /metrics` (lo agrega la libreria `discovery`, sin tocar el codigo de cada servicio).
-- `docs/` `openapi.yaml` (API REST, Swagger UI en Compose :8081), PDF/Word de la entrega (`Docs_0250947_Emiliano_Guillen.pdf`).
+- `docs/` `openapi.yaml` (API REST, Swagger UI en Compose :8081).
 - `database/schema.sql` la base: tablas y los datos de prueba (alumnos, materias, horarios).
 - `mlb/` el middleware en Go de una entrega anterior. No se usa en el compose; queda como referencia.
 - `probar.ps1` el script de pruebas automaticas.
-- `k8s/` manifiestos, Kafka, mTLS (`certs.ps1`), `deploy.ps1` y `tunel.ps1`. PDF/Word: `docs/Docs_0250947_Emiliano_Guillen.pdf`.
+- `k8s/` manifiestos, Kafka, mTLS (`certs.ps1`), `deploy.ps1` y `tunel.ps1`.
 
 Cada servicio de negocio (`alumnos`, `materias`, `inscripciones`) corre 3 veces. En total son 9 backends + `auditoria` (2 replicas) + `notificaciones` (1 replica) + `espera` (1 replica) + Kafka (+ un contenedor efimero que crea los topicos) + Kafka UI + Consul + Prometheus + Grafana + el exporter de nginx + Swagger UI + el gateway nginx + Postgres + el frontend (24 contenedores).
 
